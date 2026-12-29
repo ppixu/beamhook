@@ -4,6 +4,16 @@ Notable changes to Beamhook. The signed & notarized official build for each
 release is available on [Gumroad](https://ppixu.gumroad.com/l/beamhook) (€5,
 one-time, includes all 1.x updates); building from source is always free.
 
+## [1.5.10] — 2026-12-29
+
+### Changed
+
+- Apps and browser tabs appear in the menu much sooner after you open it.
+  Beamhook now asks all your browsers' tabs at the same time, and starts as
+  the menu opens rather than after its animation.
+- Tabs that Chrome has put to sleep no longer hold up the rest of the list
+  each time it refreshes.
+
 ## [1.5.9] — 2026-11-27
 
 ### Fixed

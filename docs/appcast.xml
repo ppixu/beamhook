@@ -15,6 +15,21 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <description>Updates for the official Beamhook build.</description>
         <language>en</language>
         <item>
+            <title>1.5.10</title>
+            <pubDate>Tue, 29 Dec 2026 21:20:11 +0200</pubDate>
+            <link>https://github.com/ppixu/beamhook/releases/tag/v1.5.10</link>
+            <sparkle:version>40</sparkle:version>
+            <sparkle:shortVersionString>1.5.10</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[<h3>Changed</h3>
+<ul>
+<li>Apps and browser tabs appear in the menu much sooner after you open it. Beamhook now asks all your browsers' tabs at the same time, and starts as the menu opens rather than after its animation.</li>
+<li>Tabs that Chrome has put to sleep no longer hold up the rest of the list each time it refreshes.</li>
+</ul>
+]]></description>
+            <enclosure url="https://updates.beamhook.app/Beamhook-1.5.10.zip" length="2823282" type="application/octet-stream" sparkle:edSignature="m707rfFVEsaJX2rtr4LRa2+ApIZUnSMIxPfvB4eQXBa67iRcJfzTqwnzv5o1n64YAO4bXOLGRjI5Q3RANSTrCg=="/>
+        </item>
+        <item>
             <title>1.5.9</title>
             <pubDate>Fri, 27 Nov 2026 13:04:19 +0200</pubDate>
             <link>https://github.com/ppixu/beamhook/releases/tag/v1.5.9</link>
@@ -615,6 +630,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: HC/cDFUSczmkHUVabMN+NttdLQfWjx7oKI/S8ruK31ckgOF79o2+LxyY7RgaFO3FaPNvY13l1R6wu7pcmuKeCA==
-length: 47908
+edSignature: fPa+wWHrHVFq7Chx6gCMVGez+OQATIqP/g9Rq9G18TWWA3TF2p4mV/46TVm2ApZbWpjnK76C2/LhYxGZsXX+Bw==
+length: 48949
 -->
