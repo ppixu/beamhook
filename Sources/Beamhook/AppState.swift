@@ -122,8 +122,11 @@ final class AppState: ObservableObject {
     /// Browser tab scans and the selection bookkeeping that follows them. Opening
     /// the menu starts a volume read and a playback poll for every row at once;
     /// on `pollRunner` the tab scan queued behind all of them, so a playing tab's
-    /// row appeared seconds after the menu did.
-    private let browserScanRunner = ScriptRunner()
+    /// row appeared seconds after the menu did. One lane per browser, so they are
+    /// scanned side by side while two scans of the same browser still take turns.
+    private let browserScanRunners = Dictionary(
+        uniqueKeysWithValues: BrowserKind.allCases.map { ($0, ScriptRunner()) })
+    private func browserScanRunner(_ browser: BrowserKind) -> ScriptRunner { browserScanRunners[browser]! }
     // Discovery must not wait behind row polling (or delay user commands).
     private let menuPlaybackRunner = ScriptRunner()
     private let metadataRunner = ScriptRunner()
@@ -1148,7 +1151,7 @@ final class AppState: ObservableObject {
         browserTargetRunning = true
 
         let context = playbackTargetContext
-        let scan = await browserScanRunner.run { [browserMediaController] in
+        let scan = await browserScanRunner(browser).run { [browserMediaController] in
             browserMediaController.scan(browser)
         }
         // A tab hook can complete while this scan is in flight. Its older
@@ -1157,7 +1160,12 @@ final class AppState: ObservableObject {
 
         browserMediaInjectionAvailable = scan.injectionAvailable
         if scan.injectionAvailable {
-            _ = recentBrowserSources(from: scan.candidates, browser: browser)
+            let sources = Self.applyingSessionTabVolumes(
+                sessionTabVolumes, to: recentBrowserSources(from: scan.candidates, browser: browser))
+            // The menu's active-source pass reuses this scan rather than asking
+            // the hooked browser again, and it has usually read the previous one
+            // by now. Show the new tabs here instead of on its next pass.
+            if isMenuVisible { publishActiveBrowserSources(sources, for: browser) }
         }
         browserMediaCandidates = Self.applyingSessionTabVolumes(sessionTabVolumes, to: scan.candidates)
         setTransportKeysHijacked(scan.injectionAvailable)
@@ -1184,7 +1192,7 @@ final class AppState: ObservableObject {
             // This is background bookkeeping, not a user command. Keep its required
             // all-tab marker cleanup off the command lane so it cannot delay a play
             // click for this browser or another app such as Spotify.
-            _ = await browserScanRunner.run { [browserMediaController] in
+            _ = await browserScanRunner(browser).run { [browserMediaController] in
                 browserMediaController.select(chosen)
             }
         }
@@ -1260,37 +1268,57 @@ final class AppState: ObservableObject {
             runningPrefixes.contains { entry.key.hasPrefix($0) }
         }
 
-        var candidates: [BrowserMediaCandidate] = []
-        for browser in browsers + swept {
-            guard !Task.isCancelled else { return }
-            let isSwept = swept.contains(browser)
-            let scanCandidates: [BrowserMediaCandidate]
-            if BrowserKind.target(id: selectedTargetID) == browser,
-               browserMediaInjectionAvailable == true {
-                scanCandidates = browserMediaCandidates
-            } else {
-                let scan = await browserScanRunner.run { [browserMediaController] in
-                    guard !isSwept || AutomationPermission.isAllowed(bundleID: browser.bundleID) == true else {
-                        return BrowserMediaScan(injectionAvailable: false, candidates: [])
-                    }
-                    return browserMediaController.scan(browser)
+        // Browsers are scanned side by side, so a slow one never delays another.
+        let contributed = await withTaskGroup(of: BrowserKind?.self) { group in
+            for browser in browsers + swept {
+                let isSwept = swept.contains(browser)
+                group.addTask { @MainActor in
+                    await self.refreshActiveSources(of: browser, isSwept: isSwept) ? browser : nil
                 }
-                scanCandidates = scan.injectionAvailable ? scan.candidates : []
             }
-            let sources = Self.applyingSessionTabVolumes(
-                sessionTabVolumes,
-                to: recentBrowserSources(from: scanCandidates, browser: browser))
-            if isSwept && !sources.contains(where: \.isPlaying) { continue }
-            candidates.append(contentsOf: sources)
-            // Publish each browser as its own scan lands, even if this pass was
-            // cancelled meanwhile (the scan is live either way): a browser with
-            // many tabs no longer holds back another browser's rows, and the
-            // restart that follows Core Audio reporting a browser cannot
-            // discard a scan that already finished.
-            activeBrowserMediaCandidates = activeBrowserMediaCandidates.filter { $0.browser != browser } + sources
+            return await group.reduce(into: Set<BrowserKind>()) { result, browser in
+                if let browser { result.insert(browser) }
+            }
         }
         guard !Task.isCancelled else { return }
-        activeBrowserMediaCandidates = candidates
+        // Drop browsers that no longer have a source. One this pass did not scan
+        // stays if an overlapping sweep found it playing in the meantime.
+        let scanned = Set(browsers + swept)
+        let rememberedNow = recentBrowserBundleIDs()
+        activeBrowserMediaCandidates.removeAll {
+            !contributed.contains($0.browser)
+                && (scanned.contains($0.browser) || !rememberedNow.contains($0.browser.bundleID))
+        }
+    }
+
+    /// Scan one browser and publish its rows as soon as they land, even if the
+    /// pass was cancelled meanwhile (the scan is live either way): the restart
+    /// that follows Core Audio reporting a browser cannot discard a scan that
+    /// already finished. False when a swept browser had nothing playing.
+    private func refreshActiveSources(of browser: BrowserKind, isSwept: Bool) async -> Bool {
+        let scanCandidates: [BrowserMediaCandidate]
+        if BrowserKind.target(id: selectedTargetID) == browser,
+           browserMediaInjectionAvailable == true {
+            scanCandidates = browserMediaCandidates
+        } else {
+            let scan = await browserScanRunner(browser).run { [browserMediaController] in
+                guard !isSwept || AutomationPermission.isAllowed(bundleID: browser.bundleID) == true else {
+                    return BrowserMediaScan(injectionAvailable: false, candidates: [])
+                }
+                return browserMediaController.scan(browser)
+            }
+            scanCandidates = scan.injectionAvailable ? scan.candidates : []
+        }
+        let sources = Self.applyingSessionTabVolumes(
+            sessionTabVolumes,
+            to: recentBrowserSources(from: scanCandidates, browser: browser))
+        if isSwept && !sources.contains(where: \.isPlaying) { return false }
+        publishActiveBrowserSources(sources, for: browser)
+        return true
+    }
+
+    private func publishActiveBrowserSources(_ sources: [BrowserMediaCandidate], for browser: BrowserKind) {
+        activeBrowserMediaCandidates = activeBrowserMediaCandidates.filter { $0.browser != browser } + sources
     }
 
     /// Rank a browser's sources with currently playing tabs first, then the selected
@@ -2146,7 +2174,7 @@ final class AppState: ObservableObject {
     }
 
     private func discoverAndPlay(_ browser: BrowserKind, source: VolumeSource, session: UInt64) async {
-        let scan = await browserScanRunner.run { [browserMediaController] in browserMediaController.scan(browser) }
+        let scan = await browserScanRunner(browser).run { [browserMediaController] in browserMediaController.scan(browser) }
         guard activeVolumeSession == session, volumeSession?.selected?.source == source,
               scan.injectionAvailable, let candidate = Self.discoveredPlaybackCandidate(scan.candidates) else { return }
         activeBrowserMediaCandidates.removeAll { $0.browser == browser }

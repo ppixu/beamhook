@@ -207,13 +207,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    /// Start refreshing as the popover begins to open. `popoverDidShow` only fires
+    /// once the show animation has finished, which would delay every row by it.
+    func popoverWillShow(_ notification: Notification) {
+        state.setMenuVisible(true)
+    }
+
     /// `NSApp.activate` can complete before NSPopover has created its window,
     /// especially on the first click after login. Promote the actual popover
     /// window once it exists so its controls never inherit the inactive state.
     /// `settleBackdrop()` already did this at show time; this is the backstop for
     /// a first click where activation hadn't landed yet.
     func popoverDidShow(_ notification: Notification) {
-        state.setMenuVisible(true)
         NSApp.activate(ignoringOtherApps: true)
         popover.contentViewController?.view.window?.makeKey()
         settleBackdrop()

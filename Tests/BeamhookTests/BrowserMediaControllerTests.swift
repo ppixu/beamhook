@@ -222,14 +222,13 @@ final class BrowserMediaControllerTests: XCTestCase {
 
     func testChromiumScanAsksEveryTabAtOnce() {
         let executor = ChromiumTabsExecutor(tabs: [(1, 1, "101"), (1, 2, "102"), (2, 1, "103")])
-        executor.delay = 0.2
         let controller = makeController(executor)
 
         let scan = controller.scan(.chrome)
 
         // Chrome answers a frozen tab never, so each one waits out its timeout.
         // Asked one after another, a window of frozen tabs took minutes.
-        XCTAssertEqual(executor.maxInFlight, 3)
+        XCTAssertEqual(executor.batches.map(\.count), [3])
         XCTAssertTrue(scan.injectionAvailable)
         XCTAssertEqual(Set(scan.candidates.map(\.tabIndex)), [1, 2])
         XCTAssertEqual(scan.candidates.count, 3)
@@ -242,10 +241,94 @@ final class BrowserMediaControllerTests: XCTestCase {
         _ = controller.scan(.chrome)
 
         // Scripts running at once inside the interpreter corrupted 1.5.3's heap.
-        // Only the tab listing may be a script; the per-tab questions are events.
-        XCTAssertEqual(executor.scripts.count, 1)
-        XCTAssertFalse(executor.scripts.contains { $0.contains("javascript") })
+        // They also queue behind every row's own script, so a scan runs none.
+        XCTAssertTrue(executor.scripts.isEmpty)
         XCTAssertEqual(executor.evaluations, 2)
+    }
+
+    func testSafariScanAsksEveryTabAtOnceWithoutTheAppleScriptInterpreter() {
+        let executor = ChromiumTabsExecutor(tabs: [(1, 1, "1"), (1, 2, "2"), (3, 1, "1")])
+        let controller = makeController(executor)
+
+        let scan = controller.scan(.safari)
+
+        XCTAssertTrue(scan.injectionAvailable)
+        XCTAssertEqual(scan.candidates.map(\.windowIndex), [1, 1, 3])
+        XCTAssertTrue(executor.scripts.isEmpty)
+        XCTAssertEqual(executor.batches.map(\.count), [3])
+    }
+
+    func testScanFallsBackToAScriptWhenTheListingEventIsNotUnderstood() {
+        let executor = ChromiumTabsExecutor(tabs: [(1, 1, "101"), (1, 2, "102")])
+        executor.listsTabsByEvent = false
+        let controller = makeController(executor)
+
+        XCTAssertEqual(controller.scan(.arc).candidates.count, 2)
+        XCTAssertEqual(executor.scripts.count, 1)
+    }
+
+    func testTabListReplyKeepsWindowPositions() {
+        func list(_ items: [NSAppleEventDescriptor]) -> NSAppleEventDescriptor {
+            let result = NSAppleEventDescriptor.list()
+            for (index, item) in items.enumerated() { result.insert(item, at: index + 1) }
+            return result
+        }
+        let text = NSAppleEventDescriptor.init(string:)
+        let missing = NSAppleEventDescriptor(typeCode: fourCharCode("msng"))
+
+        // A window without tabs still counts, or later windows would shift.
+        XCTAssertEqual(AppleEventTabEvaluator.tabIDs(
+            fromReply: list([list([text("11"), text("12")]), list([]), missing, list([text("41")])])),
+            [["11", "12"], [], [], ["41"]])
+        XCTAssertEqual(AppleEventTabEvaluator.tabIDs(fromReply: list([])), [])
+        XCTAssertNil(AppleEventTabEvaluator.tabIDs(fromReply: list([text("11")])))
+        XCTAssertNil(AppleEventTabEvaluator.tabIDs(fromReply: text("11")))
+    }
+
+    func testBatchMatchesRepliesToTheirEvents() throws {
+        let server = try EchoServer(silent: [])
+        defer { server.stop() }
+
+        let replies = AppleEventBatch.replies(to: (1...40).map(server.event), timeout: 5)
+
+        XCTAssertEqual(replies.map(EchoServer.text), (1...40).map { "\($0)" })
+    }
+
+    func testBatchGivesTabsKnownToBeSilentOnlyTheGracePeriod() throws {
+        let server = try EchoServer(silent: ["2"])
+        defer { server.stop() }
+
+        let start = Date()
+        let replies = AppleEventBatch.replies(to: (1...3).map(server.event), unlikely: [false, true, true],
+                                              timeout: 5, grace: 0.2)
+
+        // The third was silent last time and has revived since.
+        XCTAssertEqual(replies.map(EchoServer.text), ["1", nil, "3"])
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
+
+    func testBatchWaitsOutTheTimeoutForAnUnexpectedlySilentTab() throws {
+        let server = try EchoServer(silent: ["1"])
+        defer { server.stop() }
+
+        let start = Date()
+        let replies = AppleEventBatch.replies(to: (1...2).map(server.event), timeout: 0.4, grace: 0.1)
+
+        XCTAssertEqual(replies.map(EchoServer.text), [nil, "2"])
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.35)
+    }
+
+    func testExecuteEventUsesSafarisDoJavaScript() throws {
+        let target = ChromiumTarget(browser: .safari, processID: 42)
+        let event = AppleEventTabEvaluator.executeEvent("1 + 1", in: target, window: 2, tab: 3)
+
+        XCTAssertEqual(event.eventClass, fourCharCode("sfri"))
+        XCTAssertEqual(event.eventID, fourCharCode("dojs"))
+        XCTAssertEqual(event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue, "1 + 1")
+        let tab = try XCTUnwrap(specifier(event.paramDescriptor(forKeyword: fourCharCode("dcnm"))))
+        XCTAssertEqual(tab.desiredClass, fourCharCode("bTab"))
+        XCTAssertEqual(tab.index, 3)
+        XCTAssertEqual(try XCTUnwrap(specifier(tab.container)).index, 2)
     }
 
     func testExecuteEventAddressesAChromeTabByPosition() throws {
@@ -306,6 +389,8 @@ final class BrowserMediaControllerTests: XCTestCase {
         executor.silentTabIDs = []
         let scan = controller.scan(.chrome)
 
+        // Told apart, so the frozen ones do not hold up the tabs that answer.
+        XCTAssertEqual(executor.batches.map { $0.filter(\.wasSilent).map(\.id) }, [[], ["102"]])
         XCTAssertEqual(scan.candidates.count, 2)
         _ = controller.select(scan.candidates[0])
         XCTAssertTrue(executor.scripts.last?.contains("set silentTabIDs to {}") == true)
@@ -329,7 +414,7 @@ final class BrowserMediaControllerTests: XCTestCase {
 
         XCTAssertEqual(controller.scan(.chrome).candidates.count, 2)
         XCTAssertEqual(lookups, 1)
-        XCTAssertEqual(executor.targetPIDs, [1, 1, 1])
+        XCTAssertEqual(executor.targetPIDs, [1, 1])
     }
 
     func testHeadlessOnlyBrowserReceivesNoScanOrTabCommands() {
@@ -356,7 +441,9 @@ final class BrowserMediaControllerTests: XCTestCase {
     func testChromiumScanAndWalkAppleScriptsCompile() throws {
         let executor = ChromiumTabsExecutor(tabs: [(1, 1, "101"), (1, 2, "102")])
         executor.silentTabIDs = ["102"]
+        executor.listsTabsByEvent = false
         let controller = makeController(executor)
+        _ = controller.scan(.safari)
         let candidate = try XCTUnwrap(controller.scan(.brave).candidates.first)
         _ = controller.select(candidate)
         _ = controller.togglePlayPause(candidate)
@@ -776,12 +863,11 @@ private final class ChromiumTabsExecutor: BrowserScriptExecuting, ChromiumTabEva
                                           @unchecked Sendable {
     let tabs: [(window: Int, tab: Int, id: String)]
     var silentTabIDs: Set<String> = []
-    var delay: TimeInterval = 0
+    var listsTabsByEvent = true
     private let lock = NSLock()
-    private var inFlight = 0
-    private(set) var maxInFlight = 0
-    private var evaluated = 0
-    var evaluations: Int { lock.withLock { evaluated } }
+    private var recordedBatches: [[BrowserTabPosition]] = []
+    var batches: [[BrowserTabPosition]] { lock.withLock { recordedBatches } }
+    var evaluations: Int { batches.joined().count }
     private var recorded: [String] = []
     var scripts: [String] { lock.withLock { recorded } }
 
@@ -791,6 +877,12 @@ private final class ChromiumTabsExecutor: BrowserScriptExecuting, ChromiumTabEva
 
     private var pids: [pid_t] = []
     var targetPIDs: [pid_t] { lock.withLock { pids } }
+
+    func tabIDs(in target: ChromiumTarget, timeout: TimeInterval) -> [[String]]? {
+        guard listsTabsByEvent else { return nil }
+        lock.withLock { pids.append(target.processID) }
+        return tabIDsByWindow(tabs)
+    }
 
     func run(_ source: String, targeting target: ChromiumTarget) -> ScriptResult {
         lock.withLock { pids.append(target.processID) }
@@ -807,17 +899,16 @@ private final class ChromiumTabsExecutor: BrowserScriptExecuting, ChromiumTabEva
     }
 
     func evaluate(_ javascript: String, in target: ChromiumTarget,
-                  window: Int, tab: Int, timeout: TimeInterval) -> ScriptResult {
+                  tabs asked: [BrowserTabPosition], timeout: TimeInterval) -> [ScriptResult] {
         lock.withLock {
             pids.append(target.processID)
-            evaluated += 1
-            inFlight += 1
-            maxInFlight = max(maxInFlight, inFlight)
+            recordedBatches.append(asked)
         }
-        defer { lock.withLock { inFlight -= 1 } }
+        return asked.map(answer)
+    }
 
-        Thread.sleep(forTimeInterval: delay)
-        guard let entry = tabs.first(where: { $0.window == window && $0.tab == tab }),
+    private func answer(_ asked: BrowserTabPosition) -> ScriptResult {
+        guard let entry = tabs.first(where: { $0.window == asked.window && $0.tab == asked.tab }),
               !silentTabIDs.contains(entry.id) else {
             return ScriptResult(output: nil, succeeded: false)
         }
@@ -825,6 +916,72 @@ private final class ChromiumTabsExecutor: BrowserScriptExecuting, ChromiumTabEva
         return ScriptResult(
             output: #"{"sourceID":"\#(sourceID)","title":"Test","artist":"","host":"www.youtube.com","playing":true,"selected":false,"live":false,"volume":50}"#,
             succeeded: true)
+    }
+}
+
+/// Answers each Apple Event sent to its port with the event's own text, except
+/// for the texts it is told to ignore.
+private final class EchoServer: @unchecked Sendable {
+    private var port = mach_port_t(MACH_PORT_NULL)
+    private let silent: Set<String>
+    private let finished = DispatchSemaphore(value: 0)
+
+    init(silent: Set<String>) throws {
+        self.silent = silent
+        XCTAssertEqual(mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &port), KERN_SUCCESS)
+        XCTAssertEqual(mach_port_insert_right(mach_task_self_, port, port,
+                                              mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)), KERN_SUCCESS)
+        Thread { [self] in
+            while answerNext() {}
+            finished.signal()
+        }.start()
+    }
+
+    func stop() {
+        mach_port_mod_refs(mach_task_self_, port, MACH_PORT_RIGHT_RECEIVE, -1)
+        finished.wait()
+        mach_port_deallocate(mach_task_self_, port)
+    }
+
+    func event(_ number: Int) -> NSAppleEventDescriptor {
+        let target = NSAppleEventDescriptor(descriptorType: DescType(typeMachPort), bytes: &port,
+                                            length: MemoryLayout<mach_port_t>.size)!
+        let event = NSAppleEventDescriptor.appleEvent(
+            withEventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEGetData),
+            targetDescriptor: target, returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID))
+        event.setParam(NSAppleEventDescriptor(string: "\(number)"), forKeyword: AEKeyword(keyDirectObject))
+        return event
+    }
+
+    static func text(_ event: NSAppleEventDescriptor?) -> String? {
+        event?.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue
+    }
+
+    private func answerNext() -> Bool {
+        let size = 16 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
+        defer { buffer.deallocate() }
+        let header = buffer.bindMemory(to: mach_msg_header_t.self, capacity: 1)
+        guard mach_msg(header, MACH_RCV_MSG, 0, mach_msg_size_t(size), port, 0,
+                       mach_port_name_t(MACH_PORT_NULL)) == MACH_MSG_SUCCESS else { return false }
+        var event = AppleEvent(), reply = AppleEvent()
+        guard AEDecodeMessage(header, &event, &reply) == noErr else { return true }
+        let received = NSAppleEventDescriptor(aeDescNoCopy: &event)
+        let answer = NSAppleEventDescriptor(aeDescNoCopy: &reply)
+        guard let text = Self.text(received), !silent.contains(text) else { return true }
+        answer.setParam(NSAppleEventDescriptor(string: text), forKeyword: AEKeyword(keyDirectObject))
+        AESendMessage(answer.aeDesc, nil, AESendMode(kAENoReply), 60)
+        return true
+    }
+}
+
+private func tabIDsByWindow(_ tabs: [(window: Int, tab: Int, id: String)]) -> [[String]] {
+    (0..<(tabs.map(\.window).max() ?? 0)).map { index in
+        let own = tabs.filter { $0.window == index + 1 }
+        return (0..<(own.map(\.tab).max() ?? 0)).map { tab in
+            own.first { $0.tab == tab + 1 }?.id ?? "0"
+        }
     }
 }
 
@@ -845,12 +1002,16 @@ private final class RecordingScriptExecutor: BrowserScriptExecuting, ChromiumTab
         return ScriptResult(output: output, succeeded: succeeds)
     }
 
+    func tabIDs(in target: ChromiumTarget, timeout: TimeInterval) -> [[String]]? { nil }
+
     func evaluate(_ javascript: String, in target: ChromiumTarget,
-                  window: Int, tab: Int, timeout: TimeInterval) -> ScriptResult {
-        let row = output?.split(separator: "\n").dropFirst().first {
-            $0.hasPrefix("\(window)\t\(tab)\t")
+                  tabs: [BrowserTabPosition], timeout: TimeInterval) -> [ScriptResult] {
+        tabs.map { tab in
+            let row = output?.split(separator: "\n").dropFirst().first {
+                $0.hasPrefix("\(tab.window)\t\(tab.tab)\t")
+            }
+            return ScriptResult(output: row.map { String($0.split(separator: "\t", maxSplits: 2)[2]) },
+                                succeeded: succeeds)
         }
-        return ScriptResult(output: row.map { String($0.split(separator: "\t", maxSplits: 2)[2]) },
-                            succeeded: succeeds)
     }
 }

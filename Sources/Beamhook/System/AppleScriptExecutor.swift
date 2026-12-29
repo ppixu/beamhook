@@ -57,67 +57,243 @@ protocol BrowserScriptExecuting: ScriptExecuting {
     func run(_ source: String, targeting target: ChromiumTarget) -> ScriptResult
 }
 
-/// Asks one Chromium tab to evaluate JavaScript. Called from many threads at once.
-protocol ChromiumTabEvaluating: Sendable {
-    /// The page's result as text — `nil` output for a `null`/`undefined` result —
-    /// or `succeeded == false` when the tab did not answer within `timeout`.
-    func evaluate(_ javascript: String, in target: ChromiumTarget,
-                  window: Int, tab: Int, timeout: TimeInterval) -> ScriptResult
+/// One tab a scan asks, by its position in the browser.
+struct BrowserTabPosition: Equatable, Sendable {
+    let window: Int
+    let tab: Int
+    let id: String
+    /// The latest scan got no answer from this tab, so it is probably frozen.
+    var wasSilent = false
 }
 
-/// Sends Chromium's `execute javascript` Apple Event (`CrSu`/`ExJa`) straight
-/// to the browser, without the AppleScript interpreter. The Apple Event Manager
-/// is thread-safe, so a scan can ask every tab at once while scripts keep taking
-/// turns in `AppleScriptExecutor`. The tab is addressed as
+/// Asks browser tabs questions without a script. Blocks its (background) caller.
+protocol ChromiumTabEvaluating: Sendable {
+    /// Every tab's id, one array per window in the browser's window order, or
+    /// nil when the browser did not give a usable answer.
+    func tabIDs(in target: ChromiumTarget, timeout: TimeInterval) -> [[String]]?
+
+    /// Each page's result as text, in the order of `tabs` — `nil` output for a
+    /// `null`/`undefined` result — or `succeeded == false` for a tab that did
+    /// not answer within `timeout`.
+    func evaluate(_ javascript: String, in target: ChromiumTarget,
+                  tabs: [BrowserTabPosition], timeout: TimeInterval) -> [ScriptResult]
+}
+
+/// Posts Apple Events without blocking on each, and collects the replies on a
+/// port of its own.
+///
+/// Blocking sends cannot be overlapped: as soon as two threads of one process
+/// wait for replies at once, one of them sits out a fixed ~500 ms even though
+/// the browser answered in 8. Queued replies have no such stall — 70 tabs across
+/// three browsers answer in ~35 ms. They go to a private port rather than the
+/// app's event queue because that queue stands still while the main thread
+/// tracks a menu or a slider, which would make every tab look silent.
+enum AppleEventBatch {
+    /// Sends every event at once and returns their replies in order, nil for one
+    /// that failed or missed `timeout`. Events marked `unlikely` are given only
+    /// `grace` once all the others are in.
+    static func replies(to events: [NSAppleEventDescriptor], unlikely: [Bool]? = nil,
+                        timeout: TimeInterval, grace: TimeInterval = 0) -> [NSAppleEventDescriptor?] {
+        var results = [NSAppleEventDescriptor?](repeating: nil, count: events.count)
+        var port = mach_port_t(MACH_PORT_NULL)
+        guard mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &port) == KERN_SUCCESS else {
+            return results
+        }
+        // Closing the port discards whatever arrives after the deadline.
+        defer { mach_port_mod_refs(mach_task_self_, port, MACH_PORT_RIGHT_RECEIVE, -1) }
+        // A port holds 5 messages by default; make room for a reply per tab.
+        var limits = mach_port_limits(mpl_qlimit: mach_port_msgcount_t(MACH_PORT_QLIMIT_LARGE))
+        _ = withUnsafeMutablePointer(to: &limits) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: 1) {
+                mach_port_set_attributes(mach_task_self_, port, MACH_PORT_LIMITS_INFO, $0, 1)
+            }
+        }
+
+        let start = Date()
+        let deadline = start.addingTimeInterval(timeout)
+        let replyPort = NSAppleEventDescriptor(descriptorType: DescType(typeMachPort), bytes: &port,
+                                               length: MemoryLayout<mach_port_t>.size)!
+        // Never interact: a frozen tab must cost its timeout, nothing more.
+        let mode = AESendMode(kAEQueueReply) | AESendMode(kAENeverInteract)
+        var pending: [Int32: Int] = [:]
+        for (index, event) in events.enumerated() {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { break }
+            event.setAttribute(replyPort, forKeyword: AEKeyword(keyReplyPortAttr))
+            guard let id = returnID(event),
+                  AESendMessage(event.aeDesc, nil, mode, max(1, Int(remaining * 60))) == noErr
+            else { continue }
+            pending[id] = index
+        }
+
+        while !pending.isEmpty {
+            let onlyUnlikely = pending.values.allSatisfy { unlikely?[$0] == true }
+            let limit = onlyUnlikely ? min(deadline, start.addingTimeInterval(grace)) : deadline
+            guard let reply = receive(on: port, before: limit) else { break }
+            if let id = returnID(reply), let index = pending.removeValue(forKey: id) {
+                results[index] = reply
+            }
+        }
+        return results
+    }
+
+    /// The next reply on `port`, or nil once `limit` has passed.
+    private static func receive(on port: mach_port_t, before limit: Date) -> NSAppleEventDescriptor? {
+        var size = 16 * 1024
+        while true {
+            let buffer = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
+            defer { buffer.deallocate() }
+            let header = buffer.bindMemory(to: mach_msg_header_t.self, capacity: 1)
+            // Replies already waiting are taken even when the limit has passed.
+            let milliseconds = mach_msg_timeout_t(max(0, limit.timeIntervalSinceNow * 1000))
+            let status = mach_msg(header, MACH_RCV_MSG | MACH_RCV_TIMEOUT | MACH_RCV_LARGE, 0,
+                                  mach_msg_size_t(size), port, milliseconds, mach_port_name_t(MACH_PORT_NULL))
+            if status == MACH_RCV_TOO_LARGE {
+                // The message stays queued and the header says how big it is.
+                size = Int(header.pointee.msgh_size) + 1024
+                continue
+            }
+            guard status == MACH_MSG_SUCCESS else { return nil }
+            var event = AppleEvent()
+            guard AEDecodeMessage(header, &event, nil) == noErr else { continue }
+            return NSAppleEventDescriptor(aeDescNoCopy: &event)
+        }
+    }
+
+    private static func returnID(_ event: NSAppleEventDescriptor) -> Int32? {
+        event.attributeDescriptor(forKeyword: AEKeyword(keyReturnIDAttr))?.int32Value
+    }
+}
+
+/// Sends Chromium's `execute javascript` Apple Event (`CrSu`/`ExJa`), or Safari's
+/// `do JavaScript` (`sfri`/`dojs`), straight to the browser, without the AppleScript interpreter, so a scan can ask every tab
+/// at once while scripts keep taking turns in `AppleScriptExecutor`. The tab is addressed as
 /// `tab <tab> of window <window>`, built from the browser's own class codes.
 struct AppleEventTabEvaluator: ChromiumTabEvaluating {
-    func evaluate(_ javascript: String, in target: ChromiumTarget,
-                  window: Int, tab: Int, timeout: TimeInterval) -> ScriptResult {
-        let event = Self.executeEvent(javascript, in: target, window: window, tab: tab)
-        do {
-            // Never interact: a frozen tab must cost its timeout, nothing more.
-            let reply = try event.sendEvent(options: [.waitForReply, .neverInteract],
-                                            timeout: timeout)
-            if let error = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber)),
-               error.int32Value != noErr {
-                return ScriptResult(output: nil, succeeded: false)
+    /// How long a tab that ignored the latest scan is given once the others are in.
+    /// One the user has revived answers as quickly as they do.
+    private static let silentTabGrace: TimeInterval = 0.25
+
+    /// `id of every tab of every window` in one round trip (Safari's tabs have no
+    /// id, so their `index` stands in). The equivalent script takes ~400 ms, most
+    /// of it interpreter setup, and waits its turn for the script lock first.
+    func tabIDs(in target: ChromiumTarget, timeout: TimeInterval) -> [[String]]? {
+        let (windowClass, tabClass) = Self.classCodes(target.browser)
+        let event = Self.event("core", "getd", to: target)
+        let tabs = Self.everySpecifier(tabClass, in: Self.everySpecifier(windowClass, in: .null()))
+        let property = NSAppleEventDescriptor(
+            typeCode: Self.code(target.browser == .safari ? "pidx" : "ID  "))
+        event.setParam(Self.specifier("prop", form: OSType(formPropertyID), key: property, in: tabs),
+                       forKeyword: AEKeyword(keyDirectObject))
+        guard let reply = AppleEventBatch.replies(to: [event], timeout: timeout)[0],
+              !Self.isError(reply),
+              let result = reply.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))
+        else { return nil }
+        return Self.tabIDs(fromReply: result)
+    }
+
+    /// A list of windows, each a list of ids. A window that has no tabs (Safari's
+    /// Settings) keeps its place, because tabs are addressed by window position.
+    static func tabIDs(fromReply reply: NSAppleEventDescriptor) -> [[String]]? {
+        guard reply.descriptorType == DescType(typeAEList) else { return nil }
+        var windows: [[String]] = []
+        for index in 0..<reply.numberOfItems {
+            guard let window = reply.atIndex(index + 1) else { return nil }
+            if window.descriptorType == DescType(typeAEList) {
+                windows.append((0..<window.numberOfItems).map { window.atIndex($0 + 1)?.stringValue ?? "" })
+            } else if window.descriptorType == DescType(typeType),
+                      window.typeCodeValue == code("msng") {
+                windows.append([])
+            } else {
+                return nil
             }
+        }
+        return windows
+    }
+
+    func evaluate(_ javascript: String, in target: ChromiumTarget,
+                  tabs: [BrowserTabPosition], timeout: TimeInterval) -> [ScriptResult] {
+        let events = tabs.map {
+            Self.executeEvent(javascript, in: target, window: $0.window, tab: $0.tab)
+        }
+        return AppleEventBatch.replies(
+            to: events, unlikely: tabs.map(\.wasSilent),
+            timeout: timeout, grace: Self.silentTabGrace
+        ).map { reply in
+            guard let reply, !Self.isError(reply) else { return .scriptFailed }
             // A page answering `null` comes back as `missing value`, which has no
             // string value — the same nil the scan script used to return as "OK".
             let result = reply.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))
             return ScriptResult(output: result?.stringValue, succeeded: true)
-        } catch {
-            return ScriptResult(output: nil, succeeded: false)
         }
+    }
+
+    private static func isError(_ reply: NSAppleEventDescriptor) -> Bool {
+        (reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value ?? 0) != noErr
     }
 
     static func executeEvent(_ javascript: String, in target: ChromiumTarget,
                              window: Int, tab: Int) -> NSAppleEventDescriptor {
-        // Arc's dictionary has its own window and tab classes; the command and
-        // its parameter are Chromium's in every browser.
-        let (windowClass, tabClass) = target.browser == .arc ? ("WiND", "tAbB") : ("cwin", "CrTb")
-        let event = NSAppleEventDescriptor.appleEvent(
-            withEventClass: code("CrSu"), eventID: code("ExJa"),
+        let (windowClass, tabClass) = classCodes(target.browser)
+        let tabSpecifier = indexSpecifier(tabClass, tab,
+                                          in: indexSpecifier(windowClass, window, in: .null()))
+        let source = NSAppleEventDescriptor(string: javascript)
+        // Safari takes the script as the direct object and the tab as `in`.
+        guard target.browser != .safari else {
+            let event = event("sfri", "dojs", to: target)
+            event.setParam(source, forKeyword: AEKeyword(keyDirectObject))
+            event.setParam(tabSpecifier, forKeyword: code("dcnm"))
+            return event
+        }
+        let event = event("CrSu", "ExJa", to: target)
+        event.setParam(tabSpecifier, forKeyword: AEKeyword(keyDirectObject))
+        event.setParam(source, forKeyword: code("JvSc"))
+        return event
+    }
+
+    /// Safari's and Arc's dictionaries have their own window or tab classes; the
+    /// rest share Chromium's.
+    private static func classCodes(_ browser: BrowserKind) -> (window: String, tab: String) {
+        switch browser {
+        case .safari: ("cwin", "bTab")
+        case .arc: ("WiND", "tAbB")
+        case .chrome, .brave, .vivaldi: ("cwin", "CrTb")
+        }
+    }
+
+    private static func event(_ eventClass: String, _ eventID: String,
+                              to target: ChromiumTarget) -> NSAppleEventDescriptor {
+        NSAppleEventDescriptor.appleEvent(
+            withEventClass: code(eventClass), eventID: code(eventID),
             targetDescriptor: NSAppleEventDescriptor(processIdentifier: target.processID),
             returnID: AEReturnID(kAutoGenerateReturnID),
             transactionID: AETransactionID(kAnyTransactionID))
-        let windowSpecifier = indexSpecifier(windowClass, window, in: .null())
-        event.setParam(indexSpecifier(tabClass, tab, in: windowSpecifier),
-                       forKeyword: AEKeyword(keyDirectObject))
-        event.setParam(NSAppleEventDescriptor(string: javascript), forKeyword: code("JvSc"))
-        return event
     }
 
     /// `<class> <index> of <container>`.
     private static func indexSpecifier(_ desiredClass: String, _ index: Int,
                                        in container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        specifier(desiredClass, form: OSType(formAbsolutePosition),
+                  key: NSAppleEventDescriptor(int32: Int32(index)), in: container)
+    }
+
+    /// `every <class> of <container>`.
+    private static func everySpecifier(_ desiredClass: String,
+                                       in container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        var all = OSType(kAEAll)
+        let ordinal = NSAppleEventDescriptor(descriptorType: DescType(typeAbsoluteOrdinal),
+                                             bytes: &all, length: MemoryLayout<OSType>.size)!
+        return specifier(desiredClass, form: OSType(formAbsolutePosition), key: ordinal, in: container)
+    }
+
+    private static func specifier(_ desiredClass: String, form: OSType, key: NSAppleEventDescriptor,
+                                  in container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
         let record = NSAppleEventDescriptor.record()
         record.setDescriptor(NSAppleEventDescriptor(typeCode: code(desiredClass)),
                              forKeyword: AEKeyword(keyAEDesiredClass))
-        record.setDescriptor(NSAppleEventDescriptor(enumCode: OSType(formAbsolutePosition)),
+        record.setDescriptor(NSAppleEventDescriptor(enumCode: form),
                              forKeyword: AEKeyword(keyAEKeyForm))
-        record.setDescriptor(NSAppleEventDescriptor(int32: Int32(index)),
-                             forKeyword: AEKeyword(keyAEKeyData))
+        record.setDescriptor(key, forKeyword: AEKeyword(keyAEKeyData))
         record.setDescriptor(container, forKeyword: AEKeyword(keyAEContainer))
         return record.coerce(toDescriptorType: DescType(typeObjectSpecifier))!
     }
@@ -222,9 +398,9 @@ final class BrowserMediaController: @unchecked Sendable {
     private let resolveTarget: (BrowserKind) -> ChromiumTarget?
     private let tabEvaluator: ChromiumTabEvaluating
     private static let tabTimeoutSeconds = 2
-    /// How many tabs a Chromium scan asks at once. Chrome answers concurrent
-    /// sends independently, so a silent tab only holds up its own thread.
-    private static let scanWidth = 24
+    /// Safari answers all its tabs from one thread, so a slow page holds up the rest.
+    private static let safariTabTimeoutSeconds = 5
+    private static let listTimeoutSeconds = 5
     private let silentTabsLock = NSLock()
     /// Per browser, the tabs that did not answer the latest scan, by the
     /// browser's own tab `id`.
@@ -252,40 +428,34 @@ final class BrowserMediaController: @unchecked Sendable {
     }
 
     func scan(_ browser: BrowserKind) -> BrowserMediaScan {
-        guard browser != .safari else {
-            let result = executor.run(scanScript(browser))
-            guard result.succeeded, let output = result.output, output.hasPrefix("OK") else {
-                return BrowserMediaScan(injectionAvailable: false, candidates: [])
-            }
-            return BrowserMediaScan(injectionAvailable: true,
-                                    candidates: candidates(from: output, browser: browser))
-        }
-
         guard let target = resolveTarget(browser) else {
             return BrowserMediaScan(injectionAvailable: false, candidates: [])
         }
-        let listing = executor.run(tabListScript(browser), targeting: target)
-        guard listing.succeeded, let output = listing.output, output.hasPrefix("OK") else {
+        let tabs: [BrowserTabPosition]
+        if let windows = tabEvaluator.tabIDs(in: target, timeout: TimeInterval(Self.listTimeoutSeconds)) {
+            let silent = Set(silentTabsLock.withLock { silentTabIDs[browser] ?? [] })
+            tabs = windows.enumerated().flatMap { window, ids in
+                ids.enumerated().map { tab, id in
+                    BrowserTabPosition(window: window + 1, tab: tab + 1, id: id,
+                                       wasSilent: browser != .safari && silent.contains(id))
+                }
+            }
+        } else if browser == .safari {
+            return scanSafariByScript()
+        } else if let listed = listTabsByScript(browser, in: target) {
+            tabs = listed
+        } else {
             return BrowserMediaScan(injectionAvailable: false, candidates: [])
         }
-        let tabs = output.split(separator: "\n", omittingEmptySubsequences: true).dropFirst()
-            .compactMap { row -> (window: Int, tab: Int, id: String)? in
-                let fields = row.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
-                guard fields.count == 3, let window = Int(fields[0]), let tab = Int(fields[1]) else {
-                    return nil
-                }
-                return (window, tab, String(fields[2]))
-            }
         guard !tabs.isEmpty else {
             setSilentTabIDs([], for: browser)
             return BrowserMediaScan(injectionAvailable: true, candidates: [])
         }
 
-        let answers = Self.concurrentMap(tabs.count, width: Self.scanWidth) { [tabEvaluator] index in
-            tabEvaluator.evaluate(Self.scanJavaScript, in: target,
-                                  window: tabs[index].window, tab: tabs[index].tab,
-                                  timeout: TimeInterval(Self.tabTimeoutSeconds))
-        }
+        let answers = tabEvaluator.evaluate(
+            Self.scanJavaScript, in: target, tabs: tabs,
+            timeout: TimeInterval(browser == .safari ? Self.safariTabTimeoutSeconds
+                                                     : Self.tabTimeoutSeconds))
         var silent: [String] = []
         var answered = false
         var candidates: [BrowserMediaCandidate] = []
@@ -307,6 +477,30 @@ final class BrowserMediaController: @unchecked Sendable {
         // Every tab failing is what a disabled "Allow JavaScript from Apple
         // Events" looks like.
         return BrowserMediaScan(injectionAvailable: answered, candidates: candidates)
+    }
+
+    /// Fallback for a browser that does not answer the listing event.
+    private func listTabsByScript(_ browser: BrowserKind, in target: ChromiumTarget) -> [BrowserTabPosition]? {
+        let listing = executor.run(tabListScript(browser), targeting: target)
+        guard listing.succeeded, let output = listing.output, output.hasPrefix("OK") else { return nil }
+        return output.split(separator: "\n", omittingEmptySubsequences: true).dropFirst()
+            .compactMap { row -> BrowserTabPosition? in
+                let fields = row.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+                guard fields.count == 3, let window = Int(fields[0]), let tab = Int(fields[1]) else {
+                    return nil
+                }
+                return BrowserTabPosition(window: window, tab: tab, id: String(fields[2]))
+            }
+    }
+
+    /// Fallback for a Safari that does not answer the listing event.
+    private func scanSafariByScript() -> BrowserMediaScan {
+        let result = executor.run(scanScript(.safari))
+        guard result.succeeded, let output = result.output, output.hasPrefix("OK") else {
+            return BrowserMediaScan(injectionAvailable: false, candidates: [])
+        }
+        return BrowserMediaScan(injectionAvailable: true,
+                                candidates: candidates(from: output, browser: .safari))
     }
 
     private func candidates(from output: String, browser: BrowserKind) -> [BrowserMediaCandidate] {
@@ -347,28 +541,6 @@ final class BrowserMediaController: @unchecked Sendable {
     private func silentTabsLiteral(_ browser: BrowserKind) -> String {
         let ids = silentTabsLock.withLock { silentTabIDs[browser] ?? [] }
         return "{" + ids.map { "\"\($0)\"" }.joined(separator: ", ") + "}"
-    }
-
-    /// Runs `work` for each index on up to `width` threads at once, returning
-    /// the results in index order. Blocks until every one has finished.
-    private static func concurrentMap<T>(_ count: Int, width: Int,
-                                         _ work: @escaping (Int) -> T) -> [T] {
-        var results = [T?](repeating: nil, count: count)
-        var next = 0
-        let lock = NSLock()
-        let group = DispatchGroup()
-        for _ in 0..<min(width, count) {
-            DispatchQueue.global(qos: .userInitiated).async(group: group) {
-                while true {
-                    let index: Int = lock.withLock { defer { next += 1 }; return next }
-                    guard index < count else { return }
-                    let result = work(index)
-                    lock.withLock { results[index] = result }
-                }
-            }
-        }
-        group.wait()
-        return results.map { $0! }
     }
 
     private func run(_ source: String, in browser: BrowserKind) -> ScriptResult {
@@ -503,8 +675,7 @@ final class BrowserMediaController: @unchecked Sendable {
         """
     }
 
-    /// Safari's scan: one script walks every tab. Safari does not leave tabs
-    /// unable to answer, so it keeps the single round trip.
+    /// Safari's fallback scan: one script walks every tab.
     private func scanScript(_ browser: BrowserKind) -> String {
         let evaluate = "do JavaScript javascriptSource in candidateTab"
         return """
